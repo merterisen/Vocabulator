@@ -158,24 +158,32 @@ with left_col:
 
             # Process LLM if user confirmed
             if st.session_state['process_llm']:
-                with st.spinner("Processing LLM..."):
-                    try:
-                        llm_manager = LLMManager(llm_model, api_key, llm_workers, cefr_level)
-                        
-                        progress_bar = st.progress(0, text="Starting LLM translation...")
-                        def update_progress(current, total):
-                            progress_bar.progress(current / total, text=f"Processing batch {current} of {total}...")
+                
+                llm_container = st.container()
+
+                if st.button("Cancel LLM", type="secondary"):
+                    st.session_state['process_llm'] = False
+                    st.rerun()
+
+                with llm_container:
+                    with st.spinner("Processing LLM..."):
+                        try:
+                            llm_manager = LLMManager(llm_model, api_key, llm_workers, cefr_level)
                             
-                        st.session_state['working_df'] = llm_manager.create_translates(
-                            st.session_state['working_df'], language, translate_language, exclude_known_words_llm, progress_callback=update_progress
-                        )
-                        progress_bar.empty()
-                        
-                        st.success("LLM Complete!")
-                    except Exception as e:
-                        st.error(f"Process Error: {str(e)}")
-                    finally:
-                        st.session_state['process_llm'] = False
+                            progress_bar = st.progress(0, text="Starting LLM translation...")
+                            def update_progress(current, total):
+                                progress_bar.progress(current / total, text=f"Processing batch {current} of {total}...")
+                                
+                            st.session_state['working_df'] = llm_manager.create_translates(
+                                st.session_state['working_df'], language, translate_language, exclude_known_words_llm, progress_callback=update_progress
+                            )
+                            progress_bar.empty()
+                            
+                            st.success("LLM Complete!")
+                        except Exception as e:
+                            st.error(f"Process Error: {str(e)}")
+                        finally:
+                            st.session_state['process_llm'] = False
 
 
         # ==========================================
