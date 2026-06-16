@@ -3,7 +3,7 @@
 WINDOW_TITLE = "Vocabulator"
 
 # LLM Configuration
-LLM_BATCH_SIZE = 20
+LLM_BATCH_SIZE = 15
 
 # OpenAI Prices per 1M tokens.
 # https://developers.openai.com/api/docs/pricing

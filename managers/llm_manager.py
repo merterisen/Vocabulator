@@ -1,4 +1,5 @@
 import math
+import time
 import concurrent.futures
 from openai import OpenAI
 import pandas as pd
@@ -23,17 +24,18 @@ class LLMManager:
         - translate_sentence
     """
 
-    def __init__(self, llm_model, api_key, llm_workers):
+    def __init__(self, llm_model, api_key, llm_workers, cefr_level="B1"):
         self.llm_model = llm_model
-        self.client = OpenAI(api_key=api_key)
+        self.api_key = api_key
         self.llm_workers = llm_workers
+        self.cefr_level = cefr_level
     
 
     # =================================================================
     # GLOBAL FUNCTIONS
     # =================================================================
 
-    def create_translates(self, input_df:pd.DataFrame, language:str, translate_language:str, exclude_known_words_llm:bool) -> pd.DataFrame:
+    def create_translates(self, input_df:pd.DataFrame, language:str, translate_language:str, exclude_known_words_llm:bool, progress_callback=None) -> pd.DataFrame:
         if input_df is None or input_df.empty:
             return input_df
 
@@ -45,6 +47,9 @@ class LLMManager:
         total_batches = math.ceil(len(words) / batch_size)        
         output_data = {}
 
+        if total_batches == 0:
+            return input_df
+
         batches = [words[i*batch_size : (i+1)*batch_size] for i in range(total_batches)]
 
         def process_batch(batch_idx, words_to_send_llm):
@@ -54,25 +59,49 @@ class LLMManager:
             except Exception as e:
                 return batch_idx, words_to_send_llm, None, e
 
+        completed_batches = 0
+        failed_batches = 0
+        last_error = None
         # Using parallel workers to speed up without hitting rate limits too quickly
         with concurrent.futures.ThreadPoolExecutor(max_workers=self.llm_workers) as executor:
-            futures = [executor.submit(process_batch, i, batch) for i, batch in enumerate(batches)]
+            futures = []
+            for i, batch in enumerate(batches):
+                futures.append(executor.submit(process_batch, i, batch))
+                time.sleep(1)  # To prevent hitting rate limit
+                
             for future in concurrent.futures.as_completed(futures):
                 batch_idx, words_to_send_llm, client_output, error = future.result()
+                
+                completed_batches += 1
+                if progress_callback:
+                    progress_callback(completed_batches, total_batches)
+
                 if error:
-                    print(f"Error processing batch {batch_idx} for words {words_to_send_llm}: {error}")
-                elif client_output:
+                    failed_batches += 1
+                    last_error = error
+                    print(f"Error processing batch {batch_idx+1}/{total_batches} for words {words_to_send_llm}: {error}")
+                elif client_output is not None:
+                    print(f"Successfully processed batch {batch_idx+1}/{total_batches}")
                     for item in client_output:
-                        word_key = item.get("word", "").lower().strip()
+                        word_key = str(item.get("word", "")).lower().strip()
                         if word_key:
                             output_data[word_key] = item
+
+        if failed_batches == total_batches and total_batches > 0:
+            raise Exception(f"All translation batches failed. Last error: {last_error}")
+        elif failed_batches > 0:
+            print(f"Warning: {failed_batches}/{total_batches} batches failed.")
         
 
         # Using apply to safely map, if a word failed -> leave fields empty
         output_df = input_df.copy()
-        output_df['sentence'] = output_df['word'].apply(lambda x: output_data.get(x.lower().strip(), {}).get('sentence', ''))
-        output_df['translate_word'] = output_df['word'].apply(lambda x: output_data.get(x.lower().strip(), {}).get('translate_word', ''))
-        output_df['translate_sentence'] = output_df['word'].apply(lambda x: output_data.get(x.lower().strip(), {}).get('translate_sentence', ''))
+        for col in ['sentence', 'translate_word', 'translate_sentence']:
+            if col not in output_df.columns:
+                output_df[col] = ''
+            output_df[col] = output_df.apply(
+                lambda row: output_data.get(str(row['word']).lower().strip(), {}).get(col, row[col]),
+                axis=1
+            )
         
         return output_df
                 
@@ -123,21 +152,26 @@ class LLMManager:
 
     def _send_to_llm(self, words_to_send_llm:list, language:str, translate_language:str) -> list:
 
+        word_list_str = ", ".join(str(w) for w in words_to_send_llm)
         prompt = f"""
         You are a vocabulary assistant.
         Source Language: {language}
         Target Language: {translate_language}
         
-        Word List: {", ".join(words_to_send_llm)}
+        Word List: {word_list_str}
 
         Task:
         For each word in the list, provide:
-        1. An example sentence in the Source Language ({language}) containing the word.
+        1. An example sentence at a {self.cefr_level} level in the Source Language ({language}) containing the word.
         2. The translation of the word in the Target Language ({translate_language}).
         3. The translation of the example sentence in the Target Language ({translate_language}).
         """
 
-        response = self.client.beta.chat.completions.parse(
+        # Instantiate a separate client per thread to avoid connection pool exhaustion
+        # and ensure thread-safety for concurrent HTTP requests.
+        client = OpenAI(api_key=self.api_key, max_retries=3)
+
+        response = client.beta.chat.completions.parse(
             model = self.llm_model,
             messages=[
                 {"role": "system", "content": "You are a helpful dictionary assistant."},
