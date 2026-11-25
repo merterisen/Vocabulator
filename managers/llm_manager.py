@@ -18,6 +18,7 @@ if not logger.handlers:
     logger.addHandler(ch)
 
 class TranslationItem(BaseModel):
+    id: int = Field(description="The id of the word, exactly as given in the word list")
     word: str = Field(description="The original word")
     sentence: str = Field(description="Example sentence in source language")
     translate_word: str = Field(description="Translated word")
@@ -52,10 +53,13 @@ class LLMManager:
             logger.warning("input_df is None or empty. Returning early.")
             return input_df
 
+        # (row_position, word) pairs. LLM output is matched back to rows by position, never by word text.
+        word_values = input_df['word'].tolist()
         if exclude_known_words_llm:
-            words = input_df[input_df['is_known'] == False]['word'].tolist()
+            is_known_values = input_df['is_known'].tolist()
+            words = [(pos, word) for pos, word in enumerate(word_values) if is_known_values[pos] == False]
         else:
-            words = input_df['word'].tolist()
+            words = list(enumerate(word_values))
         
         logger.debug(f"Total words to translate: {len(words)}")
 
@@ -76,7 +80,7 @@ class LLMManager:
         def process_batch(batch_idx, words_to_send_llm):
             try:
                 logger.debug(f"[Batch {batch_idx+1}/{total_batches}] Starting processing for {len(words_to_send_llm)} words.")
-                client_output = self._send_to_llm(words_to_send_llm, language, translate_language)
+                client_output = self._send_to_llm([word for _, word in words_to_send_llm], language, translate_language)
                 logger.debug(f"[Batch {batch_idx+1}/{total_batches}] Successfully retrieved response.")
                 return batch_idx, words_to_send_llm, client_output, None
             except Exception as e:
@@ -111,9 +115,13 @@ class LLMManager:
                 elif client_output is not None:
                     logger.info(f"Successfully processed batch {batch_idx+1}/{total_batches}")
                     for item in client_output:
-                        word_key = str(item.get("word", "")).lower().strip()
-                        if word_key:
-                            output_data[word_key] = item
+                        # ids are 1-based positions within this batch; ignore anything out of range.
+                        local_id = item.get("id")
+                        if isinstance(local_id, int) and 1 <= local_id <= len(words_to_send_llm):
+                            row_pos = words_to_send_llm[local_id - 1][0]
+                            output_data[row_pos] = item
+                        else:
+                            logger.warning(f"[Batch {batch_idx+1}/{total_batches}] Ignoring item with invalid id: {local_id}")
         finally:
             logger.debug("Cleaning up executor and futures...")
             for future in futures:
@@ -128,15 +136,15 @@ class LLMManager:
         
 
         logger.info("Merging LLM outputs back to DataFrame...")
-        # Using apply to safely map, if a word failed -> leave fields empty
+        # Rows without an LLM result keep their previous values.
         output_df = input_df.copy()
         for col in ['sentence', 'translate_word', 'translate_sentence']:
             if col not in output_df.columns:
                 output_df[col] = ''
-            output_df[col] = output_df.apply(
-                lambda row: output_data.get(str(row['word']).lower().strip(), {}).get(col, row[col]),
-                axis=1
-            )
+            values = output_df[col].tolist()
+            for row_pos, item in output_data.items():
+                values[row_pos] = item.get(col, values[row_pos])
+            output_df[col] = values
         
         logger.info("create_translates finished successfully.")
         return output_df
@@ -188,16 +196,17 @@ class LLMManager:
 
     def _send_to_llm(self, words_to_send_llm:list, language:str, translate_language:str) -> list:
 
-        word_list_str = ", ".join(str(w) for w in words_to_send_llm)
+        word_list_str = "\n".join(f"{i}: {w}" for i, w in enumerate(words_to_send_llm, start=1))
         prompt = f"""
         You are a vocabulary assistant.
         Source Language: {language}
         Target Language: {translate_language}
         
-        Word List: {word_list_str}
+        Word List (id: word):
+        {word_list_str}
 
         Task:
-        For each word in the list, provide:
+        For each word in the list, return its id unchanged and provide:
         1. An example sentence at a {self.cefr_level} level in the Source Language ({language}) containing the word.
         2. The translation of the word in the Target Language ({translate_language}).
         3. The translation of the example sentence in the Target Language ({translate_language}).

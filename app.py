@@ -78,6 +78,8 @@ with left_col:
                             st.session_state['source_df'] = source_df.copy(deep=True)
                             # Editable/transformable data for preview and user actions.
                             st.session_state['working_df'] = source_df.copy(deep=True)
+                            # Keep the file name for exports, even if the uploader is cleared later.
+                            st.session_state['export_name'] = uploaded_file_name
                             st.success("NLP Complete!")
                         except Exception as e:
                             st.error(f"Process Error: {str(e)}")
@@ -270,21 +272,23 @@ with right_col:
             if exclude_known_words_export:
                 export_df = export_df[export_df["is_known"] == False].reset_index(drop=True)
 
+            export_name = st.session_state.get('export_name') or "vocabulator"
+
             col1, col2, col3 = st.columns([1, 1, 1])
 
             with col1:
                 csv_data = export_df.to_csv(index=False).encode("utf-8")
-                st.download_button(label="Export CSV", data=csv_data, file_name=uploaded_file_name+"_words.csv", mime="text/csv")
+                st.download_button(label="Export CSV", data=csv_data, file_name=f"{export_name}_words.csv", mime="text/csv")
 
             with col2:
                 buffer = io.BytesIO()
                 export_df.to_excel(buffer, index=False)
-                st.download_button(label="Export Excel", data=buffer.getvalue(), file_name=uploaded_file_name+"_words.xlsx", mime="application/vnd.ms-excel")
-                
+                st.download_button(label="Export Excel", data=buffer.getvalue(), file_name=f"{export_name}_words.xlsx", mime="application/vnd.ms-excel")
+
             with col3:
-                anki_manager = AnkiManager(deck_name=f"{uploaded_file_name} Deck")
+                anki_manager = AnkiManager(deck_name=f"{export_name} Deck")
                 apkg_data = anki_manager.generate_apkg(export_df)
-                st.download_button(label="Export Anki", data=apkg_data, file_name=f"{uploaded_file_name}_deck.apkg", mime="application/octet-stream")
+                st.download_button(label="Export Anki", data=apkg_data, file_name=f"{export_name}_deck.apkg", mime="application/octet-stream")
         
         else:
             st.title("Welcome to Vocabulator")

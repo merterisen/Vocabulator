@@ -16,6 +16,7 @@ class NLPManager:
             raise ValueError(f"No configuration found for language: {language_name}")
             
         self.model_name = lang_config["model"]
+        self.min_length = lang_config.get("min_length", config.DEFAULT_MIN_WORD_LENGTH)
         self.nlp = None
 
 
@@ -47,7 +48,7 @@ class NLPManager:
         for doc in self.nlp.pipe(known_words_texts, batch_size=20):
             for token in doc:
                 if token.is_alpha:
-                    lemmatized_known_words.add(token.lemma_.lower())
+                    lemmatized_known_words.add(self._get_lemma(token))
 
         return lemmatized_known_words
 
@@ -71,8 +72,10 @@ class NLPManager:
 
         for doc in self.nlp.pipe(texts, batch_size=20):
             for token in doc:
-                if (token.is_alpha and not token.is_stop and len(token.lemma_) > 2 and token.pos_ in config.VALID_POS_TAGS):
-                    lemma = token.lemma_.lower()
+                if token.is_alpha and not token.is_stop and token.pos_ in config.VALID_POS_TAGS:
+                    lemma = self._get_lemma(token)
+                    if len(lemma) < self.min_length:
+                        continue
 
                     # words_data configuration
                     if lemma not in lemmatized_words_data:
@@ -121,3 +124,32 @@ class NLPManager:
     # =================================================================
     # LOCAL FUNCTIONS
     # =================================================================
+
+    def _get_lemma(self, token) -> str:
+        """
+        Returns a normalized, lowercased lemma for the token.
+        """
+        # Some models (e.g. Chinese) have no lemmatizer and return an empty lemma.
+        lemma = token.lemma_ or token.text
+
+        # Korean lemmas are morpheme sequences, e.g. "학교+에서" (ncn+jca), "공부+하+ㅂ니다" (ncpa+xsv+ef).
+        if self.model_name.startswith("ko_") and "+" in lemma:
+            morphemes = lemma.split("+")
+            tags = token.tag_.split("+")
+
+            if len(tags) == len(morphemes):
+                # Keep leading morphemes up to the first ending (e*) or particle (j*).
+                stem_parts = []
+                for morpheme, tag in zip(morphemes, tags):
+                    if tag.startswith(("e", "j")):
+                        break
+                    stem_parts.append(morpheme)
+                stem = "".join(stem_parts) or morphemes[0]
+            else:
+                stem = morphemes[0]
+
+            # Predicates get the dictionary-form ending "다".
+            is_predicate = token.pos_ in {"VERB", "ADJ"} or (tags and tags[0].startswith("p"))
+            lemma = stem + "다" if is_predicate else stem
+
+        return lemma.lower()

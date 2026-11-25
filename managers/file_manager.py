@@ -2,9 +2,13 @@ import io
 import fitz
 
 
+# Keep each text chunk well below spaCy's default nlp.max_length (1,000,000 chars).
+MAX_CHUNK_CHARS = 100_000
+
+
 class FileManager:
     """
-    Converts uploaded files to PDF and extracts text content.
+    Extracts text content from uploaded files.
     """
 
     # =================================================================
@@ -12,64 +16,41 @@ class FileManager:
     # =================================================================
 
     def extract_texts_from_pdf(self, uploaded_file) -> list[str]:
-        pdf_stream = self._convert_uploaded_file_to_pdf(uploaded_file)
+        """
+        Returns the text of the uploaded file as a list of chunks
+        (one per page for paged documents).
+        """
+        uploaded_file.seek(0)
+        file_bytes = uploaded_file.read()
+        extension = uploaded_file.name.rsplit(".", 1)[-1].lower() if "." in uploaded_file.name else ""
 
-        with fitz.open(stream=pdf_stream.getvalue(), filetype="pdf") as doc:
-            texts = [page.get_text() for page in doc]
+        if extension in {"txt", "md"}:
+            return self._chunk_text(file_bytes.decode("utf-8", errors="ignore"))
+
+        if extension in {"csv", "xls", "xlsx", "ods"}:
+            return self._chunk_text(self._sheet_file_to_text(file_bytes, extension))
+
+        # PDF, EPUB, images and other formats supported by PyMuPDF.
+        try:
+            with fitz.open(stream=file_bytes, filetype=extension or None) as doc:
+                texts = [page.get_text() for page in doc]
+        except Exception as exc:
+            raise ValueError(
+                "File type not supported. Supported formats: PDF, EPUB, TXT, MD, CSV, XLS, XLSX, ODS."
+            ) from exc
+
+        if not any(text.strip() for text in texts):
+            raise ValueError("File appears empty or text extraction failed.")
+
         return texts
 
     # =================================================================
     # LOCAL FUNCTIONS
     # =================================================================
 
-    def _convert_uploaded_file_to_pdf(self, uploaded_file) -> io.BytesIO:
-        uploaded_file.seek(0)
-        file_bytes = uploaded_file.read()
-        extension = uploaded_file.name.rsplit(".", 1)[-1].lower() if "." in uploaded_file.name else ""
-
-        if extension == "pdf":
-            return io.BytesIO(file_bytes)
-
-        if extension in {"txt", "md"}:
-            return self._text_file_to_pdf(file_bytes)
-        
-        if extension in {"csv", "xls", "xlsx", "ods"}:
-            return self._sheet_file_to_pdf(file_bytes, extension)
-
-        if extension == "epub":
-            return self._epub_file_to_pdf(file_bytes)
-   
-        # For image and other supported document formats, rely on PyMuPDF conversion.
-        try:
-            with fitz.open(stream=file_bytes, filetype=extension or None) as source_doc:
-                pdf_bytes = source_doc.convert_to_pdf()
-            return io.BytesIO(pdf_bytes)
-        except Exception as exc:
-            raise ValueError(
-                "File type not supported. Supported formats: PDF, EPUB, TXT, MD, CSV, XLS, XLSX, ODS."
-            ) from exc
-
-
-
-    def _epub_file_to_pdf(self, file_bytes: bytes) -> io.BytesIO:
+    def _sheet_file_to_text(self, file_bytes: bytes, extension: str) -> str:
         """
-        Converts EPUB files to PDF.
-        """
-        try:
-            with fitz.open(stream=file_bytes, filetype="epub") as epub_doc:
-                extracted_text = "\n\n".join(page.get_text() for page in epub_doc)
-        except Exception as exc:
-            raise ValueError("Could not read EPUB content.") from exc
-
-        if not extracted_text.strip():
-            raise ValueError("EPUB appears empty or text extraction failed.")
-
-        return self._text_file_to_pdf(extracted_text.encode("utf-8"))
-
-
-    def _sheet_file_to_pdf(self, file_bytes: bytes, extension: str) -> io.BytesIO:
-        """
-        Converts sheet files to PDF.
+        Converts sheet files to delimited plain text.
         """
         import pandas as pd
 
@@ -78,30 +59,39 @@ class FileManager:
         elif extension in {"xls", "xlsx", "ods"}:
             df = pd.read_excel(io.BytesIO(file_bytes))
         else:
-            raise ValueError("Unsupported sheet extension for PDF conversion.")
+            raise ValueError("Unsupported sheet extension.")
 
-        # Convert to delimited plain text and reuse text->PDF path.
-        sheet_text = df.to_csv(index=False)
-        return self._text_file_to_pdf(sheet_text.encode("utf-8"))
-    
+        return df.to_csv(index=False)
 
 
-    def _text_file_to_pdf(self, file_bytes: bytes) -> io.BytesIO:
+    def _chunk_text(self, text: str) -> list[str]:
         """
-        Converts text files to PDF.
+        Splits text into chunks on line boundaries so that no chunk exceeds MAX_CHUNK_CHARS.
         """
-        text = file_bytes.decode("utf-8", errors="ignore")
-        with fitz.open() as pdf_doc:
-            page = pdf_doc.new_page()
-            y = 36
-            max_y = page.rect.height - 36
+        chunks = []
+        current = []
+        current_len = 0
 
-            for line in text.splitlines() or [""]:
-                if y > max_y:
-                    page = pdf_doc.new_page()
-                    y = 36
-                    max_y = page.rect.height - 36
-                page.insert_text((36, y), line)
-                y += 14
+        for line in text.splitlines(keepends=True):
+            # Hard-split pathologically long lines (flush first to keep order).
+            if len(line) > MAX_CHUNK_CHARS and current:
+                chunks.append("".join(current))
+                current, current_len = [], 0
+            while len(line) > MAX_CHUNK_CHARS:
+                split_at = line.rfind(" ", 0, MAX_CHUNK_CHARS)
+                if split_at <= 0:
+                    split_at = MAX_CHUNK_CHARS
+                chunks.append(line[:split_at])
+                line = line[split_at:]
 
-            return io.BytesIO(pdf_doc.write())
+            if current_len + len(line) > MAX_CHUNK_CHARS and current:
+                chunks.append("".join(current))
+                current, current_len = [], 0
+
+            current.append(line)
+            current_len += len(line)
+
+        if current:
+            chunks.append("".join(current))
+
+        return chunks or [""]

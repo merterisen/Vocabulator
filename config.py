@@ -23,7 +23,8 @@ LANGUAGES = {
     },
     "Chinese": {
         "model": "zh_core_web_sm",
-        "articles": {}
+        "articles": {},
+        "min_length": 1,
     },
     "Croatian": {
         "model": "hr_core_news_sm",
@@ -64,10 +65,12 @@ LANGUAGES = {
     "Japanese": {
         "model": "ja_core_news_sm",
         "articles": {},
+        "min_length": 1,
     },
     "Korean": {
         "model": "ko_core_news_sm",
         "articles": {},
+        "min_length": 2,
     },
     "Lithuanian": {
         "model": "lt_core_news_sm",
@@ -75,10 +78,6 @@ LANGUAGES = {
     },
     "Macedonian": {
         "model": "mk_core_news_sm",
-        "articles": {},
-    },
-    "Multi-language": {
-        "model": "xx_ent_wiki_sm",
         "articles": {},
     },
     "Norwegian Bokmål": {
@@ -120,3 +119,6 @@ LANGUAGES = {
 }
 
 VALID_POS_TAGS = {"NOUN", "VERB", "ADJ", "ADV"}
+
+# Minimum lemma length for a word to be extracted. Languages can override it with "min_length".
+DEFAULT_MIN_WORD_LENGTH = 3
