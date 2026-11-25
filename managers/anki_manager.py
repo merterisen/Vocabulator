@@ -100,7 +100,11 @@ class AnkiManager:
             self.deck_name
         )
 
-        for _, row in df.iterrows():
+        # "due" is the new-card position in Anki. Each note gets its own increasing position, and both
+        # cards of a note (word -> translation and the reverse) share it, like Anki's own CSV import.
+        # With genanki's default (due=0 for every card) all positions tie and Anki shows all forward
+        # cards first, so the reverse cards never come up within the daily new-card limit.
+        for position, (_, row) in enumerate(df.iterrows(), start=1):
             word = str(row.get('word', '')) if not pd.isna(row.get('word')) else ''
             sentence = str(row.get('sentence', '')) if 'sentence' in row and not pd.isna(row.get('sentence')) else ''
             audio = ''
@@ -110,7 +114,8 @@ class AnkiManager:
 
             note = genanki.Note(
                 model=self.model,
-                fields=[word, sentence, audio, translate_word, translate_sentence, translate_note]
+                fields=[word, sentence, audio, translate_word, translate_sentence, translate_note],
+                due=position,
             )
             deck.add_note(note)
 

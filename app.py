@@ -127,6 +127,13 @@ with left_col:
                 help="Exclude words you already know from being sent to the LLM, to reduce token usage and API cost.",
             )
 
+            # Lets the user continue a cancelled/partially failed run without paying again for finished rows.
+            only_missing_llm = st.checkbox(
+                "Only translate words without a translation",
+                value=True,
+                help="Skip words that already have a translation (e.g. from a cancelled run). Uncheck to translate everything again.",
+            )
+
 
             if st.button("RUN LLM", type="primary"):
                 if st.session_state['working_df'] is None or st.session_state['working_df'].empty:
@@ -140,7 +147,7 @@ with left_col:
 
 
             if st.session_state['show_llm_confirm']:
-                llm_cost_message = LLMManager(llm_model, api_key, llm_workers, cefr_level).estimate_cost(st.session_state['working_df'], exclude_known_words_llm)
+                llm_cost_message = LLMManager(llm_model, api_key, llm_workers, cefr_level).estimate_cost(st.session_state['working_df'], exclude_known_words_llm, only_missing_llm)
                 st.warning(llm_cost_message)
 
                 col_confirm, col_cancel = st.columns(2)
@@ -158,6 +165,11 @@ with left_col:
                         st.rerun()
 
 
+            # Shown once after an interrupted LLM run (set by save_partial_llm_results).
+            if st.session_state.get('llm_notice'):
+                st.info(st.session_state.pop('llm_notice'))
+
+
             # Process LLM if user confirmed
             if st.session_state['process_llm']:
                 
@@ -169,20 +181,48 @@ with left_col:
 
                 with llm_container:
                     with st.spinner("Processing LLM..."):
+                        live_preview = None
                         try:
                             llm_manager = LLMManager(llm_model, api_key, llm_workers, cefr_level)
                             
                             progress_bar = st.progress(0, text="Starting LLM translation...")
+
+                            # Read-only live preview in the right column, replaced by the editable table when done.
+                            # (A data_editor here would rerun the script on every edit and interrupt the LLM.)
+                            live_preview = right_col.empty()
+
+                            def show_live_results(partial_df):
+                                """Shows the results received so far while the LLM is still running."""
+                                live_preview.dataframe(partial_df, height=350)
+
                             def update_progress(current, total):
+                                """Updates the progress bar after each finished batch."""
                                 progress_bar.progress(current / total, text=f"Processing batch {current} of {total}...")
-                                
+
+                            # Called if the run is interrupted (Cancel LLM or any other rerun):
+                            # keep the batches that already finished instead of discarding them.
+                            def save_partial_llm_results(partial_df, succeeded, total):
+                                """Stores the finished batches in session_state when the run is interrupted."""
+                                st.session_state['working_df'] = partial_df
+                                st.session_state['llm_notice'] = (
+                                    f"LLM stopped. {succeeded} of {total} batches were completed and kept. "
+                                    "Remaining words were left untranslated."
+                                )
+
                             st.session_state['working_df'] = llm_manager.create_translates(
-                                st.session_state['working_df'], language, translate_language, exclude_known_words_llm, progress_callback=update_progress
+                                st.session_state['working_df'], language, translate_language, exclude_known_words_llm,
+                                progress_callback=update_progress,
+                                partial_result_callback=save_partial_llm_results,
+                                only_missing=only_missing_llm,
+                                live_result_callback=show_live_results,
                             )
                             progress_bar.empty()
+                            live_preview.empty()
                             
                             st.success("LLM Complete!")
                         except Exception as e:
+                            if live_preview is not None:
+                                live_preview.empty()
                             st.error(f"Process Error: {str(e)}")
                         finally:
                             st.session_state['process_llm'] = False

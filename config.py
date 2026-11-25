@@ -1,9 +1,13 @@
-# Central place for constants. s
+# Central place for constants.
 
 WINDOW_TITLE = "Vocabulator"
 
 # LLM Configuration
 LLM_BATCH_SIZE = 15
+# Seconds between starting consecutive LLM batches (to avoid rate limits).
+LLM_SUBMIT_INTERVAL = 1.0
+# Minimum seconds between live preview refreshes while the LLM is running.
+LLM_LIVE_UPDATE_INTERVAL = 2.0
 
 # OpenAI Prices per 1M tokens.
 # https://developers.openai.com/api/docs/pricing

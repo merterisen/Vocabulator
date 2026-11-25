@@ -6,7 +6,7 @@ from openai import OpenAI
 import pandas as pd
 from typing import List
 from pydantic import BaseModel, Field
-from config import LLM_BATCH_SIZE, LLM_MODELS
+from config import LLM_BATCH_SIZE, LLM_MODELS, LLM_SUBMIT_INTERVAL, LLM_LIVE_UPDATE_INTERVAL
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG)
@@ -46,7 +46,19 @@ class LLMManager:
     # GLOBAL FUNCTIONS
     # =================================================================
 
-    def create_translates(self, input_df:pd.DataFrame, language:str, translate_language:str, exclude_known_words_llm:bool, progress_callback=None) -> pd.DataFrame:
+    def create_translates(self, input_df:pd.DataFrame, language:str, translate_language:str, exclude_known_words_llm:bool, progress_callback=None, partial_result_callback=None, only_missing:bool=False, live_result_callback=None) -> pd.DataFrame:
+        """
+        Sends the selected words to the LLM in batches and returns a copy of input_df
+        with the 'sentence', 'translate_word' and 'translate_sentence' columns filled in.
+
+        only_missing: if True, rows that already have a translation are not sent again
+            (useful to continue after a cancelled or partially failed run).
+        progress_callback(completed_batches, total_batches): called after each finished batch.
+        partial_result_callback(partial_df, succeeded_batches, total_batches): called if processing is
+            interrupted (e.g. a Streamlit rerun raised from a callback), so finished work is not lost.
+        live_result_callback(partial_df): called with the results so far while processing is running,
+            at most once every LLM_LIVE_UPDATE_INTERVAL seconds (for a live preview).
+        """
         logger.info("Starting create_translates")
         logger.debug(f"Parameters: language={language}, translate_language={translate_language}, exclude_known_words_llm={exclude_known_words_llm}")
         if input_df is None or input_df.empty:
@@ -54,12 +66,7 @@ class LLMManager:
             return input_df
 
         # (row_position, word) pairs. LLM output is matched back to rows by position, never by word text.
-        word_values = input_df['word'].tolist()
-        if exclude_known_words_llm:
-            is_known_values = input_df['is_known'].tolist()
-            words = [(pos, word) for pos, word in enumerate(word_values) if is_known_values[pos] == False]
-        else:
-            words = list(enumerate(word_values))
+        words = self._select_words(input_df, exclude_known_words_llm, only_missing)
         
         logger.debug(f"Total words to translate: {len(words)}")
 
@@ -90,43 +97,76 @@ class LLMManager:
         completed_batches = 0
         failed_batches = 0
         last_error = None
+
+        def handle_result(future):
+            nonlocal completed_batches, failed_batches, last_error
+            batch_idx, words_to_send_llm, client_output, error = future.result()
+            completed_batches += 1
+            logger.debug(f"Progress: {completed_batches}/{total_batches} batches finished.")
+
+            if error:
+                failed_batches += 1
+                last_error = error
+                logger.error(f"Error processing batch {batch_idx+1}/{total_batches}: {error}")
+            elif client_output is not None:
+                logger.info(f"Successfully processed batch {batch_idx+1}/{total_batches}")
+                for item in client_output:
+                    # ids are 1-based positions within this batch; ignore anything out of range.
+                    local_id = item.get("id")
+                    if isinstance(local_id, int) and 1 <= local_id <= len(words_to_send_llm):
+                        row_pos = words_to_send_llm[local_id - 1][0]
+                        output_data[row_pos] = item
+                    else:
+                        logger.warning(f"[Batch {batch_idx+1}/{total_batches}] Ignoring item with invalid id: {local_id}")
+
         # Using parallel workers to speed up without hitting rate limits too quickly
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=self.llm_workers)
-        futures = []
+        pending = set()
+        next_batch = 0
+        next_submit_at = 0.0
+        last_live_update = 0.0
         try:
-            logger.info(f"Submitting {total_batches} batches to executor with max_workers={self.llm_workers}...")
-            for i, batch in enumerate(batches):
-                futures.append(executor.submit(process_batch, i, batch))
-                time.sleep(1)  # To prevent hitting rate limit
-                
-            logger.info("Waiting for all LLM batches to complete...")
-            for future in concurrent.futures.as_completed(futures):
-                batch_idx, words_to_send_llm, client_output, error = future.result()
-                
-                completed_batches += 1
-                logger.debug(f"Progress: {completed_batches}/{total_batches} batches finished.")
-                if progress_callback:
-                    progress_callback(completed_batches, total_batches)
+            logger.info(f"Processing {total_batches} batches with max_workers={self.llm_workers}...")
+            # Submit batches staggered by LLM_SUBMIT_INTERVAL seconds (rate limiting), while handling
+            # finished batches in between so progress and cancellation are not blocked by submission.
+            while next_batch < total_batches or pending:
+                if next_batch < total_batches and time.monotonic() >= next_submit_at:
+                    pending.add(executor.submit(process_batch, next_batch, batches[next_batch]))
+                    next_batch += 1
+                    next_submit_at = time.monotonic() + LLM_SUBMIT_INTERVAL
 
-                if error:
-                    failed_batches += 1
-                    last_error = error
-                    logger.error(f"Error processing batch {batch_idx+1}/{total_batches}: {error}")
-                elif client_output is not None:
-                    logger.info(f"Successfully processed batch {batch_idx+1}/{total_batches}")
-                    for item in client_output:
-                        # ids are 1-based positions within this batch; ignore anything out of range.
-                        local_id = item.get("id")
-                        if isinstance(local_id, int) and 1 <= local_id <= len(words_to_send_llm):
-                            row_pos = words_to_send_llm[local_id - 1][0]
-                            output_data[row_pos] = item
-                        else:
-                            logger.warning(f"[Batch {batch_idx+1}/{total_batches}] Ignoring item with invalid id: {local_id}")
+                timeout = max(0.0, next_submit_at - time.monotonic()) if next_batch < total_batches else None
+                if pending:
+                    done, pending = concurrent.futures.wait(
+                        pending, timeout=timeout, return_when=concurrent.futures.FIRST_COMPLETED
+                    )
+                    for future in done:
+                        handle_result(future)
+                    # Report progress only after all finished results are stored,
+                    # so an interruption raised from the callback keeps them.
+                    if done and progress_callback:
+                        progress_callback(completed_batches, total_batches)
+                    # Throttled live preview; skipped for the last batch since the final result follows.
+                    if (done and live_result_callback and output_data and pending
+                            and time.monotonic() - last_live_update >= LLM_LIVE_UPDATE_INTERVAL):
+                        live_result_callback(self._merge_results(input_df, output_data))
+                        last_live_update = time.monotonic()
+                elif timeout:
+                    time.sleep(timeout)
+        except BaseException:
+            # Interrupted (user cancel / Streamlit rerun / error): hand back what finished so far.
+            if partial_result_callback and output_data:
+                logger.info(f"Interrupted. Saving partial results for {len(output_data)} words.")
+                partial_result_callback(
+                    self._merge_results(input_df, output_data),
+                    completed_batches - failed_batches,
+                    total_batches,
+                )
+            raise
         finally:
-            logger.debug("Cleaning up executor and futures...")
-            for future in futures:
-                future.cancel()
-            executor.shutdown(wait=False)
+            logger.debug("Cleaning up executor and pending batches...")
+            # Requests already in flight cannot be stopped; queued ones are cancelled.
+            executor.shutdown(wait=False, cancel_futures=True)
 
         if failed_batches == total_batches and total_batches > 0:
             logger.error("All translation batches failed.")
@@ -136,30 +176,20 @@ class LLMManager:
         
 
         logger.info("Merging LLM outputs back to DataFrame...")
-        # Rows without an LLM result keep their previous values.
-        output_df = input_df.copy()
-        for col in ['sentence', 'translate_word', 'translate_sentence']:
-            if col not in output_df.columns:
-                output_df[col] = ''
-            values = output_df[col].tolist()
-            for row_pos, item in output_data.items():
-                values[row_pos] = item.get(col, values[row_pos])
-            output_df[col] = values
+        output_df = self._merge_results(input_df, output_data)
         
         logger.info("create_translates finished successfully.")
         return output_df
                 
 
-    def estimate_cost(self, input_df: pd.DataFrame, exclude_known_words_llm: bool) -> str:
+    def estimate_cost(self, input_df: pd.DataFrame, exclude_known_words_llm: bool, only_missing: bool = False) -> str:
         """
         Estimate the cost of processing the input_df with the current LLM model.
+        Uses the same word selection as create_translates, so the estimate matches what is sent.
         Returns a formatted string with token count and estimated cost.
         """
 
-        if exclude_known_words_llm:
-            words = input_df[input_df['is_known'] == False]['word'].tolist()
-        else:
-            words = input_df['word'].tolist()
+        words = self._select_words(input_df, exclude_known_words_llm, only_missing)
         
         total_words = len(words)
         batch_size = LLM_BATCH_SIZE
@@ -193,6 +223,46 @@ class LLMManager:
     # =================================================================
     # LOCAL FUNCTIONS
     # =================================================================
+
+    def _select_words(self, input_df: pd.DataFrame, exclude_known_words_llm: bool, only_missing: bool) -> list:
+        """
+        Returns the (row_position, word) pairs that should be sent to the LLM.
+
+        exclude_known_words_llm: skip rows marked as known.
+        only_missing: skip rows whose 'translate_word' is already filled (non-empty).
+        """
+        word_values = input_df['word'].tolist()
+        is_known_values = input_df['is_known'].tolist() if 'is_known' in input_df.columns else [False] * len(word_values)
+        translated_values = (
+            input_df['translate_word'].tolist() if 'translate_word' in input_df.columns else [None] * len(word_values)
+        )
+
+        words = []
+        for pos, word in enumerate(word_values):
+            if exclude_known_words_llm and is_known_values[pos] == True:
+                continue
+            # A translation counts as present only if it is a non-empty, non-NaN value.
+            if only_missing and not pd.isna(translated_values[pos]) and str(translated_values[pos]).strip():
+                continue
+            words.append((pos, word))
+        return words
+
+
+    def _merge_results(self, input_df: pd.DataFrame, output_data: dict) -> pd.DataFrame:
+        """
+        Writes LLM results (keyed by row position) into a copy of input_df.
+        Rows without an LLM result keep their previous values.
+        """
+        output_df = input_df.copy()
+        for col in ['sentence', 'translate_word', 'translate_sentence']:
+            if col not in output_df.columns:
+                output_df[col] = ''
+            values = output_df[col].tolist()
+            for row_pos, item in output_data.items():
+                values[row_pos] = item.get(col, values[row_pos])
+            output_df[col] = values
+        return output_df
+
 
     def _send_to_llm(self, words_to_send_llm:list, language:str, translate_language:str) -> list:
 
