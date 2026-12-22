@@ -263,6 +263,16 @@ with left_col:
                     },
                 )
 
+                # Elbow curve: the `count` threshold needed to reach a given cumulative percentage.
+                st.caption("Word count by Cum. Percentage")
+                # The dot in "Cum. Percentage" breaks chart field names, so it is renamed for plotting.
+                st.line_chart(
+                    analysis_df.rename(columns={"Cum. Percentage": "coverage"}),
+                    x="coverage",
+                    y="count",
+                    x_label="Cum. Percentage",
+                )
+
 
         # ==========================================
         # SETTINGS TAB
