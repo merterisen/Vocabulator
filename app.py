@@ -20,6 +20,8 @@ if 'process_llm' not in st.session_state:
     st.session_state['process_llm'] = False
 if 'show_llm_confirm' not in st.session_state:
     st.session_state['show_llm_confirm'] = False
+if 'show_remove_confirm' not in st.session_state:
+    st.session_state['show_remove_confirm'] = False
 
 st.title(config.WINDOW_TITLE)
 
@@ -284,11 +286,32 @@ with left_col:
                 if st.session_state['working_df'] is None or st.session_state['working_df'].empty:
                     st.warning("No words found. Please run NLP first.")
                 else:
-                    st.session_state['working_df'] = st.session_state['working_df'][
-                        (st.session_state['working_df']['count'] > lower_threshold)
-                        & (st.session_state['working_df']['count'] < upper_threshold)
-                    ]
-                    st.rerun()
+                    st.session_state['show_remove_confirm'] = True
+
+            # Removal is destructive, so it only runs after an explicit confirmation.
+            if st.session_state['show_remove_confirm'] and st.session_state['working_df'] is not None:
+                words_df = st.session_state['working_df']
+                keep_mask = (words_df['count'] > lower_threshold) & (words_df['count'] < upper_threshold)
+                remove_count = int((~keep_mask).sum())
+
+                st.warning(
+                    f"Are you sure? This will remove {remove_count} of {len(words_df)} words "
+                    f"(count <= {lower_threshold} or >= {upper_threshold}), including their translations "
+                    "and your edits. This action cannot be undone."
+                )
+
+                col_remove, col_keep = st.columns(2)
+
+                with col_remove:
+                    if st.button("Confirm", key="confirm_remove", type="primary", use_container_width=True):
+                        st.session_state['working_df'] = words_df[keep_mask]
+                        st.session_state['show_remove_confirm'] = False
+                        st.rerun()
+
+                with col_keep:
+                    if st.button("Cancel", key="cancel_remove", use_container_width=True):
+                        st.session_state['show_remove_confirm'] = False
+                        st.rerun()
 
             st.divider()
             if st.button("Reset Everything", type="primary"):
@@ -347,13 +370,13 @@ with right_col:
                 """
             Vocabulator is an open-source word extraction tool that turns files into focused vocabulary lists.
 
-            - Extract words from your files
-            - Add AI translations and example sentences in your target language
+            - **NLP:** Extract words from your files
+            - **LLM:** Add AI translations and example sentences in your target language
             - Edit and export your final list in seconds
             - Built as an open-source project you can audit and contribute
             """
             )
 
             col1, col2 = st.columns(2)
-            col1.metric("Edition", "Open Source")
+            col1.metric("Built as", "Open Source")
             col2.metric("Export to", "CSV / Excel / Anki")
