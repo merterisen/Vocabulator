@@ -78,34 +78,38 @@ class NLPManager:
                         continue
 
                     # words_data configuration
-                    if lemma not in lemmatized_words_data:
-                        lemmatized_words_data[lemma] = {
+                    # Nouns are grouped apart from other words with the same lemma (e.g. German
+                    # "die Frage" vs. "fragen"), so a verb never receives a noun's article or count.
+                    word_key = (lemma, token.pos_ == "NOUN")
+                    if word_key not in lemmatized_words_data:
+                        lemmatized_words_data[word_key] = {
                             "count": 0,
                             "gender": None,
                             "pos": token.pos_,
                             "is_known": lemma in known_words
                         }
 
-                    lemmatized_words_data[lemma]["count"] += 1
+                    lemmatized_words_data[word_key]["count"] += 1
                     
                     # Article info
-                    if article_map and token.pos_ == "NOUN" and lemmatized_words_data[lemma]["gender"] is None:
+                    if article_map and token.pos_ == "NOUN" and lemmatized_words_data[word_key]["gender"] is None:
                             genders = token.morph.get("Gender")
                             if genders:
-                                lemmatized_words_data[lemma]["gender"] = genders[0]
+                                lemmatized_words_data[word_key]["gender"] = genders[0]
                     
 
         # Output Data
         output_data = []
-        for key, values in lemmatized_words_data.items():
+        for (lemma, _), values in lemmatized_words_data.items():
+            word = lemma
             # Adding Articles
             if include_articles and values["gender"]:
                 article = article_map.get(values["gender"])
                 if article:
-                    key = f"{article} {key}"
+                    word = f"{article} {lemma}"
 
             row = {
-                "word": key,
+                "word": word,
                 "count": values["count"],
                 "pos": values["pos"],
                 "is_known": values["is_known"]

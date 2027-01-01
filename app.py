@@ -20,8 +20,8 @@ if 'process_llm' not in st.session_state:
     st.session_state['process_llm'] = False
 if 'show_llm_confirm' not in st.session_state:
     st.session_state['show_llm_confirm'] = False
-if 'show_remove_confirm' not in st.session_state:
-    st.session_state['show_remove_confirm'] = False
+if 'show_reset_confirm' not in st.session_state:
+    st.session_state['show_reset_confirm'] = False
 
 st.title(config.WINDOW_TITLE)
 
@@ -280,43 +280,56 @@ with left_col:
         # SETTINGS TAB
         # ==========================================
         with settings_tab:
-            lower_threshold = st.number_input("Remove words with count smaller equal than <=", min_value=0, value=0)
-            upper_threshold = st.number_input("Remove words with count greater than =>", min_value=0, value=999999)
-            if st.button("Remove Words"):
-                if st.session_state['working_df'] is None or st.session_state['working_df'].empty:
-                    st.warning("No words found. Please run NLP first.")
-                else:
-                    st.session_state['show_remove_confirm'] = True
+            def render_remove_section(name, input_label, default_value, button_label, is_removed, condition_text):
+                """
+                Renders one independent word-removal block: threshold input, button and confirmation.
 
-            # Removal is destructive, so it only runs after an explicit confirmation.
-            if st.session_state['show_remove_confirm'] and st.session_state['working_df'] is not None:
-                words_df = st.session_state['working_df']
-                keep_mask = (words_df['count'] > lower_threshold) & (words_df['count'] < upper_threshold)
-                remove_count = int((~keep_mask).sum())
+                is_removed(counts, threshold) returns a boolean mask of the rows to remove.
+                """
+                threshold = st.number_input(input_label, min_value=0, value=default_value)
+                confirm_key = f"show_remove_{name}_confirm"
 
-                st.warning(
-                    f"Are you sure? This will remove {remove_count} of {len(words_df)} words "
-                    f"(count <= {lower_threshold} or >= {upper_threshold}), including their translations "
-                    "and your edits. This action cannot be undone."
-                )
+                if st.button(button_label, key=f"remove_{name}"):
+                    if st.session_state['working_df'] is None or st.session_state['working_df'].empty:
+                        st.warning("No words found. Please run NLP first.")
+                    else:
+                        st.session_state[confirm_key] = True
 
-                col_remove, col_keep = st.columns(2)
+                # Removal is destructive, so it only runs after an explicit confirmation.
+                if st.session_state.get(confirm_key) and st.session_state['working_df'] is not None:
+                    words_df = st.session_state['working_df']
+                    remove_mask = is_removed(words_df['count'], threshold)
 
-                with col_remove:
-                    if st.button("Confirm", key="confirm_remove", type="primary", use_container_width=True):
-                        st.session_state['working_df'] = words_df[keep_mask]
-                        st.session_state['show_remove_confirm'] = False
-                        st.rerun()
+                    st.warning(
+                        f"Are you sure? This will remove {int(remove_mask.sum())} of {len(words_df)} words "
+                        f"(count {condition_text} {threshold}), including their translations "
+                        "and your edits. This action cannot be undone."
+                    )
 
-                with col_keep:
-                    if st.button("Cancel", key="cancel_remove", use_container_width=True):
-                        st.session_state['show_remove_confirm'] = False
-                        st.rerun()
+                    col_remove, col_keep = st.columns(2)
+
+                    with col_remove:
+                        if st.button("Confirm", key=f"confirm_remove_{name}", type="primary", use_container_width=True):
+                            st.session_state['working_df'] = words_df[~remove_mask]
+                            st.session_state[confirm_key] = False
+                            st.rerun()
+
+                    with col_keep:
+                        if st.button("Cancel", key=f"cancel_remove_{name}", use_container_width=True):
+                            st.session_state[confirm_key] = False
+                            st.rerun()
+
+            render_remove_section(
+                "lower", "Remove words with count smaller equal than <=", 0, "Remove Rare Words",
+                lambda counts, threshold: counts <= threshold, "<=",
+            )
 
             st.divider()
-            if st.button("Reset Everything", type="primary"):
-                st.session_state.clear()
-                st.rerun()
+
+            render_remove_section(
+                "upper", "Remove words with count greater than =>", 999999, "Remove Frequent Words",
+                lambda counts, threshold: counts >= threshold, ">=",
+            )
 
 
 # ==========================================
@@ -380,3 +393,26 @@ with right_col:
             col1, col2 = st.columns(2)
             col1.metric("Built as", "Open Source")
             col2.metric("Export to", "CSV / Excel / Anki")
+
+        st.divider()
+        if st.button("Reset Everything", type="primary"):
+            st.session_state['show_reset_confirm'] = True
+
+        # Resetting discards all results, so it only runs after an explicit confirmation.
+        if st.session_state['show_reset_confirm']:
+            st.warning(
+                "Are you sure? This will clear the word list, translations and your edits. "
+                "This action cannot be undone."
+            )
+
+            col_reset, col_back = st.columns(2)
+
+            with col_reset:
+                if st.button("Confirm", key="confirm_reset", type="primary", use_container_width=True):
+                    st.session_state.clear()
+                    st.rerun()
+
+            with col_back:
+                if st.button("Cancel", key="cancel_reset", use_container_width=True):
+                    st.session_state['show_reset_confirm'] = False
+                    st.rerun()
